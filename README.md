@@ -1,4 +1,10 @@
-## Research fork
+# Speculative decoding in llm.c
+
+**Research fork** · [Reproduce the analysis](RESEARCH.md)
+
+## When is doubling speculative lookahead worth the extra draft work?
+
+At maximum draft noise, moving from 8 to 16 proposals saves 777 target calls at a cost of 350,131 extra draft tokens in a 120,000-token simulation.
 
 Speculative sampling for GPT-2 with a C reference verifier and transition-law experiments. [Read the extension guide](dev/speculative/README.md) for the method, runnable examples and limitations.
 
