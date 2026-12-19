@@ -1,0 +1,7 @@
+# Normalize only the source files added by this fork.
+/dev/speculative/decode.c text eol=lf
+/dev/speculative/run.sh text eol=lf
+/dev/speculative/study.c text eol=lf
+/dev/speculative/test.c text eol=lf
+/llmc/speculative.c text eol=lf
+/llmc/speculative.h text eol=lf
