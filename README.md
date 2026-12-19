@@ -1,12 +1,151 @@
 # Speculative decoding in llm.c
 
-**Research fork** · [Reproduce the analysis](RESEARCH.md)
+**Research fork of [karpathy/llm.c](https://github.com/karpathy/llm.c)** · [Original project below](#llmc) · [C interface](llmc/speculative.h) · [Reproduction guide](RESEARCH.md)
 
-## When is doubling speculative lookahead worth the extra draft work?
+How many extra draft tokens would you spend to avoid one target-model call? For the four-state workload in this fork, the answer can be **one** or **more than 450** depending on how closely the draft follows the target. An acceptance rate alone cannot tell you whether the extra work makes sense.
 
-At maximum draft noise, moving from 8 to 16 proposals saves 777 target calls at a cost of 350,131 extra draft tokens in a 120,000-token simulation.
+This extension implements a verifier in C, connects it to the upstream CPU GPT-2 path and gives the sampling law a controlled test in which every transition probability is known. The ordinary training programs are unchanged. No model download is needed for the experiments below.
 
-Speculative sampling for GPT-2 with a C reference verifier and transition-law experiments. [Read the extension guide](dev/speculative/README.md) for the method, runnable examples and limitations.
+![Doubling lookahead from eight to sixteen saves fewer target calls and spends more draft tokens as noise increases.](figures/speculative-work.svg)
+
+The two panels show the same intervention. Increase the maximum lookahead from eight tokens to sixteen and hold emitted length fixed. The left panel counts a benefit and the right counts its cost. Each point comes from a pair of rows in the [recorded sweep](dev/speculative/results.csv).
+
+## Run the three checks
+
+Use a Bash shell and a C compiler with GNU C11 support. Run from the checkout root. The script creates temporary binaries and removes them on exit. Redirect standard output alone so diagnostic messages stay out of the CSV.
+
+```sh
+bash dev/speculative/run.sh > measured.csv
+diff -u dev/speculative/results.csv measured.csv
+```
+
+| Stage | What runs | What a passing run establishes |
+|---|---|---|
+| [Boundary cases](dev/speculative/test.c) | Two-token probability tables, invalid inputs and a finite enumeration | The verifier handles specific accept, reject, padding and failure paths |
+| [CPU adapter](dev/speculative/decode.c) | Two tiny models with generated weights | The draft and target can exchange token IDs and probability rows through the upstream CPU path |
+| [Transition study](dev/speculative/study.c) | Five noise settings at five lookaheads | Conditional output frequencies stay within the seeded regression tolerance |
+
+The fixture exercises the interface with random weights. It cannot tell us whether any trained draft model is useful. The transition study isolates the sampler from model quality and lets an implementation error show up as a change in a known conditional distribution.
+
+## Trace one rejected block
+
+Suppose the accepted prefix is already fixed. The draft proposes three tokens. The target accepts the first and rejects the second. The output contains two tokens, the first proposal and a freshly sampled correction. The third proposal depended on a token that never became part of the output.
+
+```mermaid
+sequenceDiagram
+    participant D as Draft
+    participant V as Verifier
+    participant T as Target
+    participant O as Output
+    D->>V: Propose A, B and C
+    T->>V: Conditional rows for the proposed path
+    V->>V: Accept A
+    V->>V: Reject B
+    V->>V: Draw correction X after A
+    V->>O: Commit A and X
+    O-->>D: Continue after A and X
+```
+
+The prefix used to compute each probability row is part of the interface. Row zero conditions on everything committed before the block. Row one additionally assumes A. Row two assumes both A and B. After B is rejected, row two describes the wrong history. Even a perfectly normalized probability vector is unsafe to use at the wrong position.
+
+There is one other way to finish. If every draft token survives, the last target row describes precisely the accepted prefix. The verifier draws a bonus token from that row. Both cases obey the same accounting identity.
+
+```text
+produced = accepted + 1
+emitted tokens over the run = retained proposals + verified blocks
+```
+
+This identity gives a cheap independent check on every line of the CSV. It also explains why the final block in a fixed-length experiment may contain no proposals. If just one token remains, the final target draw fills the budget.
+
+## The distribution after a rejection
+
+Write $q(x)$ for the draft probability and $p(x)$ for the target probability at the current prefix. A proposal drawn from $q$ is accepted with probability $\min(1,p(x)/q(x))$ on the support of $q$. The probability of producing $x$ directly from that proposal is therefore $\min(p(x),q(x))$.
+
+Consider the first row of the [binary test](dev/speculative/test.c). The input arrays contain weights, which the verifier normalizes over the active vocabulary.
+
+| Token | Draft | Target | Accepted mass | Remaining target mass |
+|---|---:|---:|---:|---:|
+| 0 | 0.75 | 0.25 | 0.25 | 0 |
+| 1 | 0.25 | 0.75 | 0.25 | 0.50 |
+
+When token 0 is proposed, its acceptance probability is one third. Token 1 always survives. Half the proposal mass is rejected overall. Every one of those rejections must return token 1 to restore the desired distribution.
+
+```mermaid
+flowchart TD
+    Q["Draw one proposal"] -->|0.75| A["Token 0"]
+    Q -->|0.25| B["Token 1"]
+    A -->|"Accept one third"| C["Output 0 · mass 0.25"]
+    A -->|"Reject two thirds"| D["Residual draw · mass 0.50"]
+    B --> E["Output 1 · mass 0.25"]
+    D --> F["Output 1 · total mass 0.75"]
+    E --> F
+```
+
+Drawing again from the unmodified target after rejection would put another 0.125 of probability on token 0 and break the law. The correct distribution on rejection is proportional to the positive part of $p-q$. Its normalizer is exactly the total rejection mass.
+
+$$
+\sum_x \max(0,p(x)-q(x))=1-\sum_x \min(p(x),q(x)).
+$$
+
+The test partitions the proposal and acceptance coins into twelve equally likely cells. Three produce token 0. This verifies the binary case without a Monte Carlo tolerance. Applying the same argument conditionally to every retained prefix gives the sequential construction.
+
+## Calling the verifier safely
+
+[spec_verify](llmc/speculative.c) accepts nonnegative float weights with a common row stride. It accumulates normalization sums in double precision. The residual sampler makes one pass to find total positive mass and another to locate the sampled token. It needs no heap-allocated residual vector.
+
+```mermaid
+flowchart LR
+    subgraph Inputs
+        T["Target · count + 1 rows"]
+        D["Draft · count rows"]
+        X["Proposal IDs"]
+        U["Independent coins"]
+    end
+    T --> V["spec_verify"]
+    D --> V
+    X --> V
+    U --> V
+    V --> R["Status and counts"]
+    V --> Y["Committed token IDs"]
+```
+
+For a block of length `count`, allocate space for `count + 1` output IDs and the same number of uniform coins. The last coin is for the bonus or correction draw. Keep the output storage disjoint from the inputs. Provide an actual vocabulary size and a stride at least that large. Padding is ignored. Every coin must be in the half-open interval from zero to one.
+
+| Return value | First diagnostic |
+|---|---|
+| `SPEC_ARGUMENT` | Check dimensions, buffer pointers, token IDs and coin bounds |
+| `SPEC_PROBABILITY` | Look for a negative, nonfinite or all-zero active row |
+| `SPEC_IMPOSSIBLE` | A proposed token has zero draft mass in its corresponding row |
+| `SPEC_NUMERICAL` | Inspect the residual normalization and floating-point build options |
+
+The implementation checks all coins before verification. It reads conditional rows only as needed and commits the output after selecting the final token. The test deliberately inserts NaNs in inactive padding and verifies that a failed call leaves a sentinel output unchanged. Compile with ordinary IEEE arithmetic. Fast-math transformations can invalidate checks on nonfinite values.
+
+## A benchmark that counts work
+
+The target has four states. In state 1 it assigns probabilities 0.05, 0.70, 0.25 and zero to the four possible successors. The draft interpolates each target row with the uniform distribution using the noise value in the CSV. At maximum noise the draft can propose a forbidden transition. Such a proposal must never survive in that context.
+
+Every setting produces 120,000 output tokens. The study counts proposals even when an early rejection makes their suffix useless. It estimates conditional transitions from the output and records the largest row total variation distance. The threshold of 0.03 is a seeded regression guard, with no claim of a universal statistical guarantee.
+
+| Uniform draft | Verified blocks | Drafted tokens | Retained | Tokens per block |
+|---|---:|---:|---:|---:|
+| Lookahead 4 | 49,251 | 197,000 | 70,749 | 2.4365 |
+| Lookahead 8 | 45,323 | 362,572 | 74,677 | 2.6477 |
+| Lookahead 16 | 44,546 | 712,703 | 75,454 | 2.6938 |
+
+The last step saves 777 blocks while adding 350,131 draft tokens. Under a deliberately simple cost model, a saved verification would have to be worth more than 450.62 draft steps to justify that change. The [full sensitivity calculation](RESEARCH.md) shows how the ratio depends on noise. A real verification pass can itself cost more at longer lookahead. Measure the actual pass durations, memory traffic and synchronization before making a throughput claim.
+
+## From synthetic rows to GPT-2
+
+```sh
+cc -std=gnu11 -O2 llmc/speculative.c dev/speculative/decode.c -lm -o /tmp/spec-decode
+/tmp/spec-decode
+```
+
+For a separate checkpoint experiment, pass paths to compatible target and draft binaries in that order. The CPU adapter expects trusted version 3 float32 checkpoints, matching vocabulary dimensions and at least 32 context positions. The two models must interpret each token ID identically. A matching vocabulary size alone cannot establish that.
+
+The adapter starts from token zero and returns 32 token IDs including the prompt. It recomputes context during draft steps. To turn this into a cached decoder, define what happens to keys and values after the first rejection, then test a run in which the correction changes every later token. A stale suffix can produce plausible outputs while silently changing the next conditional distribution.
+
+The [extension guide](dev/speculative/README.md) collects the checkpoint command and implementation notes. The original project's training documentation follows the divider.
 
 This is a downstream fork of [karpathy/llm.c](https://github.com/karpathy/llm.c) based on [revision f1e2ace6](https://github.com/karpathy/llm.c/commit/f1e2ace651495b74ae22d45d1723443fd00ecd3a). The extension was developed with AI assistance. The upstream project retains its authorship and license. Changes here have not been reviewed or endorsed by upstream maintainers.
 
